@@ -12,11 +12,16 @@ if (-not $version) { throw 'No version found in Cargo.toml' }
 # Path remapping: keeps the builder's user name out of the exe.
 $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$env:USERPROFILE=~"
 # Own target folder, so a running target\release\spacescout.exe does not block the build.
+# Always relink: Cargo would keep an exe that another checkout built into the same folder.
+cargo clean --release --package spacescout --target-dir target/dist
 cargo build --release --locked --target-dir target/dist
 
 $out = 'target/dist/upload'
 New-Item -ItemType Directory -Force $out | Out-Null
 Copy-Item target/dist/release/spacescout.exe "$out/SpaceScout.exe"
+# A wrong version inside the exe would make every installed app update again and again.
+$text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes((Resolve-Path "$out/SpaceScout.exe")))
+if (-not $text.Contains("SpaceScout/$version")) { throw "The built exe is not version $version" }
 $hash = (Get-FileHash "$out/SpaceScout.exe" -Algorithm SHA256).Hash.ToLower()
 Set-Content "$out/SpaceScout.exe.sha256" "$hash  SpaceScout.exe"
 "Built v$version ($hash)"
