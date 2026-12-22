@@ -1,0 +1,26 @@
+[package]
+name = "spacescout"
+version = "0.2.0"
+edition = "2024"
+description = "Fast disk space analyzer for Windows that tells you what is safe to delete"
+license = "MIT"
+repository = "https://github.com/HW1312/SpaceScout"
+
+[dependencies]
+eframe = "0.29"
+egui_extras = "0.29"
+rayon = "1"
+rfd = "0.15"
+sha2 = "0.11"
+trash = "5"
+ureq = { version = "3.6", default-features = false, features = ["native-tls"] }
+windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_Foundation", "Win32_Security", "Win32_System_IO", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+# Keep dependencies fast in debug builds, otherwise scanning and the UI crawl.
+[profile.dev.package."*"]
+opt-level = 2
