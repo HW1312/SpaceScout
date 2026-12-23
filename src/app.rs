@@ -7,12 +7,13 @@ use crate::sys;
 use crate::tree::{ERROR, HARDLINK, NONE, Tree};
 use crate::treemap::{self, ColorMode, Kind};
 use crate::update::{self, State as Update, Updater};
+use crate::watch::{Batch, Watcher};
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Layout, Rect, RichText, Sense, Stroke, Ui, vec2,
 };
 use egui_extras::{Column, TableBuilder};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -54,6 +55,10 @@ pub struct App {
     scanning: Option<Scanning>,
     view: Option<View>,
     updater: Updater,
+    watcher: Option<Watcher>,
+    /// Restored once the refresh is done.
+    keep: Option<Keep>,
+    ctx: egui::Context,
 }
 
 struct Scanning {
@@ -180,6 +185,124 @@ impl View {
     }
 }
 
+/// Finds nodes by path. Remembers folder contents, as events often come from the same folder.
+#[derive(Default)]
+struct PathIndex(HashMap<u32, HashMap<String, u32>>);
+
+impl PathIndex {
+    fn find(&mut self, tree: &Tree, path: &Path) -> Option<u32> {
+        path.components().try_fold(Tree::ROOT, |dir, part| {
+            let names = self.0.entry(dir).or_insert_with(|| tree.children(dir).map(|c| (tree.get(c).name.to_lowercase(), c)).collect());
+            names.get(&part.as_os_str().to_string_lossy().to_lowercase()).copied()
+        })
+    }
+}
+
+impl View {
+    /// Takes over what was deleted or renamed outside of SpaceScout. Returns true if anything changed.
+    fn apply_external(&mut self, batch: &Batch) -> bool {
+        let mut gone = Vec::new();
+        let mut renamed = false;
+        for (old, new) in &batch.renamed {
+            // Names change along the way, so nothing is remembered between renames.
+            let Some(id) = PathIndex::default().find(&self.tree, old).filter(|&id| id != Tree::ROOT) else { continue };
+            match PathIndex::default().find(&self.tree, new) {
+                Some(other) if other != id => gone.push(id),
+                _ => {
+                    let name = new.file_name().unwrap_or_default().to_string_lossy();
+                    self.tree.nodes[id as usize].name = name.into();
+                    renamed = true;
+                }
+            }
+        }
+        let mut index = PathIndex::default();
+        gone.extend(batch.gone.iter().filter_map(|p| index.find(&self.tree, p)).filter(|&id| id != Tree::ROOT));
+        gone.sort_unstable();
+        gone.dedup();
+        // Parents always have smaller ids; drop everything already covered by one.
+        let set: std::collections::HashSet<u32> = gone.iter().copied().collect();
+        gone.retain(|&id| {
+            let mut p = self.tree.get(id).parent;
+            while p != NONE && !set.contains(&p) {
+                p = self.tree.get(p).parent;
+            }
+            p == NONE
+        });
+        if renamed {
+            self.rows_dirty = true;
+            self.tm_cache = None;
+        }
+        if gone.is_empty() {
+            return renamed;
+        }
+        let before = self.tree.get(Tree::ROOT).size;
+        let first = self.tree.path(gone[0]);
+        self.forget(&gone);
+        let freed = before - self.tree.get(Tree::ROOT).size;
+        // Programs constantly remove small temporary files; that is not worth a message.
+        if freed >= 1 << 20 {
+            let what = if gone.len() == 1 { first.display().to_string() } else { format!("{} Einträge", fmt::count(gone.len() as u64)) };
+            self.message = Some(format!("✔ Liste aktualisiert: {what} wurde außerhalb von SpaceScout gelöscht ({})", fmt::size(freed)));
+        }
+        true
+    }
+
+    /// Everything the lists currently show, relative to the scanned folder.
+    fn paths_to_check(&self) -> Vec<PathBuf> {
+        let open = (0..self.expanded.len() as u32).filter(|&i| self.expanded[i as usize] && !self.tree.get(i).is_deleted());
+        let shown = open.flat_map(|i| self.tree.children(i));
+        let listed = self.analysis.cleanup.iter().map(|c| c.node).chain(self.analysis.top_files.iter().copied());
+        let root = self.tree.path(Tree::ROOT);
+        shown
+            .chain(listed.filter(|&i| !self.tree.get(i).is_deleted()))
+            .filter_map(|i| self.tree.path(i).strip_prefix(&root).ok().map(Path::to_path_buf))
+            .collect()
+    }
+}
+
+/// What the user was looking at, by path, because a new scan numbers all nodes differently.
+struct Keep {
+    tab: Tab,
+    sort: SortBy,
+    min_size: u64,
+    tm_mode: ColorMode,
+    tm_root: PathBuf,
+    selected: PathBuf,
+    expanded: Vec<PathBuf>,
+}
+
+impl View {
+    fn relative(&self, id: u32) -> PathBuf {
+        let path = self.tree.path(id);
+        path.strip_prefix(self.tree.path(Tree::ROOT)).map(Path::to_path_buf).unwrap_or_default()
+    }
+
+    fn remember(&self) -> Keep {
+        let expanded = (0..self.expanded.len() as u32).filter(|&i| self.expanded[i as usize] && !self.tree.get(i).is_deleted());
+        Keep {
+            tab: self.tab,
+            sort: self.sort,
+            min_size: self.min_size,
+            tm_mode: self.tm_mode,
+            tm_root: self.relative(self.tm_root),
+            selected: self.relative(self.selected),
+            expanded: expanded.map(|i| self.relative(i)).collect(),
+        }
+    }
+
+    fn restore(&mut self, keep: Keep) {
+        let mut index = PathIndex::default();
+        (self.tab, self.sort, self.min_size, self.tm_mode) = (keep.tab, keep.sort, keep.min_size, keep.tm_mode);
+        self.tm_root = index.find(&self.tree, &keep.tm_root).unwrap_or(Tree::ROOT);
+        self.selected = index.find(&self.tree, &keep.selected).unwrap_or(Tree::ROOT);
+        self.expanded[Tree::ROOT as usize] = false;
+        for id in keep.expanded.iter().filter_map(|p| index.find(&self.tree, p)) {
+            self.expanded[id as usize] = true;
+        }
+        self.rows_dirty = true;
+    }
+}
+
 struct DeleteJob {
     id: u32,
     path: PathBuf,
@@ -241,6 +364,9 @@ impl App {
             scanning: None,
             view: None,
             updater: Updater::start(cc.egui_ctx.clone()),
+            watcher: None,
+            keep: None,
+            ctx: cc.egui_ctx.clone(),
         };
         if let Some(folder) = sys::start_folder() {
             app.start_scan(folder);
@@ -253,6 +379,10 @@ impl App {
             // Freeing millions of nodes takes a moment; don't stall the UI for it.
             std::thread::spawn(move || drop(old));
         }
+        // Before the scan, so nothing that happens meanwhile is missed.
+        self.keep = None;
+        self.watcher = None;
+        self.watcher = Watcher::start(&root, self.ctx.clone());
         let progress = Arc::new(Progress::default());
         let (tx, rx) = mpsc::channel();
         let (p, r, threads) = (progress.clone(), root.clone(), self.threads);
@@ -276,7 +406,11 @@ impl App {
         self.scanning = None;
         self.drives = sys::drives();
 
-        self.view = Some(View::new(res, drive_used));
+        let mut view = View::new(res, drive_used);
+        if let Some(keep) = self.keep.take() {
+            view.restore(keep);
+        }
+        self.view = Some(view);
     }
 
     fn top_bar(&mut self, ui: &mut Ui) {
@@ -377,7 +511,21 @@ impl eframe::App for App {
             self.drives = sys::drives();
             self.drives_read = Instant::now();
         }
-        egui::TopBottomPanel::top("summary").show(ctx, |ui| summary_bar(ui, view));
+        // Our own deletes cause events too; they wait until the job has settled its numbers.
+        if let Some(w) = self.watcher.as_ref().filter(|_| view.delete_job.is_none()) {
+            let mut changed = false;
+            while let Some(batch) = w.poll() {
+                changed |= view.apply_external(&batch);
+                if batch.overflow {
+                    w.check(view.paths_to_check());
+                }
+            }
+            if changed {
+                self.drives = sys::drives();
+                self.drives_read = Instant::now();
+            }
+        }
+        let rescan = egui::TopBottomPanel::top("summary").show(ctx, |ui| summary_bar(ui, view)).inner;
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             if let Some(job) = &view.delete_job {
                 delete_status(ui, job);
@@ -400,6 +548,12 @@ impl eframe::App for App {
         });
         delete_dialog(ctx, view);
         power_dialog(ctx, view, self.is_admin);
+        if rescan {
+            let root = PathBuf::from(&*view.tree.get(Tree::ROOT).name);
+            let keep = view.remember();
+            self.start_scan(root);
+            self.keep = Some(keep);
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -694,10 +848,18 @@ fn scanning_ui(ui: &mut Ui, s: &Scanning) {
 
 // ---------------------------------------------------------------- summary + tabs
 
-fn summary_bar(ui: &mut Ui, v: &mut View) {
+/// Returns true if the user wants to scan again.
+fn summary_bar(ui: &mut Ui, v: &mut View) -> bool {
+    let mut rescan = false;
     let root = v.tree.get(Tree::ROOT);
     ui.add_space(2.0);
     ui.horizontal_wrapped(|ui| {
+        let idle = v.delete_job.is_none() && v.power_job.is_none();
+        rescan = ui
+            .add_enabled(idle, egui::Button::new(RichText::new("⟳").size(16.0)))
+            .on_hover_text("Neu scannen (F5). Gelöschtes verschwindet von selbst, neue und gewachsene Dateien erst damit.")
+            .clicked()
+            || idle && ui.input(|i| i.key_pressed(egui::Key::F5));
         ui.label(RichText::new(root.name.to_string()).strong());
         ui.label(format!(
             "{} in {} Dateien  ·  gescannt in {:.1} s",
@@ -753,6 +915,7 @@ fn summary_bar(ui: &mut Ui, v: &mut View) {
         }
     });
     ui.add_space(2.0);
+    rescan
 }
 
 // ---------------------------------------------------------------- tree
@@ -1895,6 +2058,103 @@ mod tests {
         assert!(v.tree.get(h.node("extra.log")).is_deleted() && !v.tree.get(h.node("big")).is_deleted());
         assert_eq!((v.tree.get(Tree::ROOT).size, v.tree.get(Tree::ROOT).files), (root_before - extra, 2));
         assert!(v.message.as_ref().unwrap().contains("1 Einträge"), "{:?}", v.message);
+    }
+
+    /// Applies watcher events until `done`.
+    fn wait_for_watcher(h: &mut Harness, w: &Watcher, done: impl Fn(&View) -> bool) {
+        let start = Instant::now();
+        while !done(&h.view) {
+            assert!(start.elapsed() < Duration::from_secs(10), "no update from the watcher");
+            if let Some(b) = w.poll() {
+                h.view.apply_external(&b);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn deleting_and_renaming_elsewhere_updates_the_list() {
+        let mut h = Harness::new("watch");
+        let w = Watcher::start(&h.base, h.ctx.clone()).unwrap();
+        let (big, small) = (h.node("big"), h.node("small"));
+        h.view.selected = small;
+
+        std::fs::rename(h.base.join("big"), h.base.join("umbenannt")).unwrap();
+        // A file that is replaced while saving still exists and must stay.
+        std::fs::remove_file(h.base.join("umbenannt").join("inner.bin")).unwrap();
+        std::fs::write(h.base.join("umbenannt").join("inner.bin"), b"new").unwrap();
+        std::fs::remove_dir_all(h.base.join("small")).unwrap();
+        wait_for_watcher(&mut h, &w, |v| v.tree.get(small).is_deleted());
+
+        let v = &h.view;
+        assert_eq!(&*v.tree.get(big).name, "umbenannt");
+        assert_eq!((v.tree.get(Tree::ROOT).files, v.selected), (1, Tree::ROOT));
+        assert_eq!(v.tree.get(Tree::ROOT).size, v.tree.get(big).size);
+        let texts = h.frame(vec![]);
+        assert!(find(&texts, "umbenannt").is_some() && find(&texts, "small").is_none());
+
+        // After lost events, everything on screen is checked again.
+        drop(w);
+        let w = Watcher::start(&h.base, h.ctx.clone()).unwrap();
+        w.check(h.view.paths_to_check());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(w.poll().unwrap().gone.is_empty());
+        let start = Instant::now();
+        drop(w);
+        assert!(start.elapsed() < Duration::from_millis(90), "the watcher did not stop");
+    }
+
+    #[test]
+    fn refresh_finds_new_files_and_keeps_the_view() {
+        let mut h = Harness::new("refresh");
+        let id = h.node("small") as usize;
+        h.view.expanded[id] = true;
+        (h.view.selected, h.view.tab, h.view.sort) = (h.node("small"), Tab::Treemap, SortBy::Name);
+        std::fs::create_dir(h.base.join("aaa")).unwrap();
+        std::fs::write(h.base.join("aaa").join("new.bin"), vec![1u8; 900_000]).unwrap();
+
+        let keep = h.view.remember();
+        h.view = View::new(scan::run(h.base.clone(), &Progress::default(), 2), None);
+        h.view.restore(keep);
+
+        let small = h.node("small");
+        assert_eq!(h.view.tree.get(Tree::ROOT).files, 3);
+        assert_eq!(h.view.selected, small);
+        assert!(h.view.tab == Tab::Treemap && h.view.sort == SortBy::Name);
+        let open: Vec<usize> = (0..h.view.expanded.len()).filter(|&i| h.view.expanded[i]).collect();
+        assert_eq!(open, [0, small as usize]);
+    }
+
+    #[test]
+    fn refresh_button_and_f5_ask_for_a_new_scan() {
+        let mut h = Harness::new("button");
+        let mut frame = |events: Vec<Event>| {
+            let mut rescan = false;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1300.0, 800.0))),
+                events,
+                ..Default::default()
+            };
+            let out = h.ctx.run(input, |ctx| {
+                rescan = egui::TopBottomPanel::top("summary").show(ctx, |ui| summary_bar(ui, &mut h.view)).inner;
+            });
+            let icon = out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == "⟳" => Some(t.visual_bounding_rect().center()),
+                _ => None,
+            });
+            (rescan, icon)
+        };
+        frame(vec![]);
+        let (rescan, icon) = frame(vec![]);
+        assert!(!rescan);
+        let pos = icon.expect("no refresh icon");
+        let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame(vec![Event::PointerMoved(pos)]);
+        assert!(!frame(vec![button(true)]).0);
+        assert!(frame(vec![button(false)]).0, "click ignored");
+        assert!(!frame(vec![]).0);
+        let f5 = Event::Key { key: egui::Key::F5, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        assert!(frame(vec![f5]).0, "F5 ignored");
     }
 
     #[test]

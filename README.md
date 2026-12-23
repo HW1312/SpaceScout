@@ -16,6 +16,7 @@ SpaceScout fragt beim Start nach Administratorrechten. Damit liest es die Dateit
 - **Ordnerbaum, Treemap, größte Dateien, Dateitypen und Alter** der Dateien
 - **Aufräumen**: findet Caches, temporäre Dateien, Build-Ordner und alte Downloads und schätzt ein, wie sicher man sie löschen kann
 - **Löschen** in den Papierkorb oder endgültig, immer erst nach Bestätigung. Endgültiges Löschen zeigt Fortschritt und Restzeit und lässt sich abbrechen
+- **Live-Aktualisierung**: was du im Explorer löschst oder umbenennst, ändert sich auch hier. Neue Dateien erscheinen nach einem Klick auf ⟳ (oder F5)
 - **Ruhezustand** verkleinern oder ausschalten, um den Platz von `hiberfil.sys` zurückzubekommen
 
 ## Automatische Updates

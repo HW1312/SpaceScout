@@ -12,6 +12,7 @@ mod sys;
 mod tree;
 mod treemap;
 mod update;
+mod watch;
 
 use eframe::egui;
 
